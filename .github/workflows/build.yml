@@ -1,0 +1,60 @@
+
+name: Build voxl Windows
+
+on:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout voxl source
+        uses: actions/checkout@v4
+        with:
+          repository: tembo/voxl
+          path: voxl
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install LLVM
+        shell: pwsh
+        run: |
+          choco install llvm -y
+          "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
+
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install esbuild
+        run: npm install -g esbuild
+
+      - name: Setup vcpkg
+        shell: pwsh
+        run: |
+          git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
+          C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+          "C:\vcpkg" >> $env:GITHUB_PATH
+          "VCPKG_ROOT=C:\vcpkg" >> $env:GITHUB_ENV
+
+      - name: Install dependencies
+        shell: pwsh
+        run: |
+          vcpkg install x264 libyuv opus --triplet x64-windows-static-md
+          "VCPKGRS_TRIPLET=x64-windows-static-md" >> $env:GITHUB_ENV
+
+      - name: Build executable
+        shell: pwsh
+        working-directory: voxl
+        run: cargo build --release
+
+      - name: Upload executable
+        uses: actions/upload-artifact@v4
+        with:
+          name: voxl-windows-x64
+          path: voxl/target/release/voxl.exe
+          if-no-files-found: error
+          retention-days: 30
