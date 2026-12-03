@@ -84,11 +84,11 @@ jobs:
           "VCPKG_ROOT=C:\vcpkg" >> $env:GITHUB_ENV
           "VCPKGRS_TRIPLET=x64-windows-static-md" >> $env:GITHUB_ENV
 
-      - name: Setup Windows Node
+      - name: Setup Node.js LTS
         if: runner.os == 'Windows'
         uses: actions/setup-node@v4
         with:
-          node-version: 22
+          node-version: lts/*
 
       - name: Install Windows dependencies
         if: runner.os == 'Windows'
