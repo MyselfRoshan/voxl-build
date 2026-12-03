@@ -1,60 +1,178 @@
 
-name: Build voxl Windows
+name: Auto Build voxl
 
 on:
   workflow_dispatch:
+  schedule:
+    - cron: "*/15 * * * *"
+
+permissions:
+  contents: write
+
+concurrency:
+  group: voxl-release-build
+  cancel-in-progress: false
 
 jobs:
-  build:
-    runs-on: windows-latest
+  check-release:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.check.outputs.tag }}
+      build: ${{ steps.check.outputs.build }}
 
     steps:
-      - name: Checkout voxl source
+      - name: Check upstream release
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          TAG=$(gh api repos/tembo/voxl/releases/latest --jq '.tag_name')
+
+          echo "Upstream release: $TAG"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+          if gh release view "voxl-$TAG" \
+            --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Already built: $TAG"
+            echo "build=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "New release found: $TAG"
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    needs: check-release
+    if: needs.check-release.outputs.build == 'true'
+
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            platform: windows-x64
+          - os: macos-latest
+            platform: macos
+          - os: ubuntu-latest
+            platform: linux-x64
+
+    runs-on: ${{ matrix.os }}
+
+    steps:
+      - name: Checkout upstream release
         uses: actions/checkout@v4
         with:
           repository: tembo/voxl
+          ref: ${{ needs.check-release.outputs.tag }}
           path: voxl
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install LLVM
+      # Windows dependencies
+      - name: Setup Windows
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
           choco install llvm -y
           "C:\Program Files\LLVM\bin" >> $env:GITHUB_PATH
 
-      - name: Install Node.js
+          git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
+          C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
+
+          "C:\vcpkg" >> $env:GITHUB_PATH
+          "VCPKG_ROOT=C:\vcpkg" >> $env:GITHUB_ENV
+          "VCPKGRS_TRIPLET=x64-windows-static-md" >> $env:GITHUB_ENV
+
+      - name: Setup Windows Node
+        if: runner.os == 'Windows'
         uses: actions/setup-node@v4
         with:
           node-version: 22
 
-      - name: Install esbuild
-        run: npm install -g esbuild
-
-      - name: Setup vcpkg
+      - name: Install Windows dependencies
+        if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          git clone https://github.com/microsoft/vcpkg.git C:\vcpkg
-          C:\vcpkg\bootstrap-vcpkg.bat -disableMetrics
-          "C:\vcpkg" >> $env:GITHUB_PATH
-          "VCPKG_ROOT=C:\vcpkg" >> $env:GITHUB_ENV
-
-      - name: Install dependencies
-        shell: pwsh
-        run: |
+          npm install -g esbuild
           vcpkg install x264 libyuv opus --triplet x64-windows-static-md
-          "VCPKGRS_TRIPLET=x64-windows-static-md" >> $env:GITHUB_ENV
 
-      - name: Build executable
-        shell: pwsh
+      # macOS dependencies
+      - name: Install macOS dependencies
+        if: runner.os == 'macOS'
+        run: |
+          brew install x264 opus pkgconf esbuild
+
+      # Linux dependencies using upstream Nix environment
+      - name: Setup Nix
+        if: runner.os == 'Linux'
+        uses: cachix/install-nix-action@v31
+
+      # Build
+      - name: Build Windows
+        if: runner.os == 'Windows'
         working-directory: voxl
         run: cargo build --release
 
-      - name: Upload executable
+      - name: Build macOS
+        if: runner.os == 'macOS'
+        working-directory: voxl
+        run: cargo build --release
+
+      - name: Build Linux
+        if: runner.os == 'Linux'
+        working-directory: voxl
+        run: nix-shell --run "cargo build --release"
+
+      # Package Windows
+      - name: Package Windows
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist
+          Compress-Archive `
+            -Path voxl\target\release\voxl.exe `
+            -DestinationPath dist\voxl-windows-x64.zip
+
+      # Package macOS and Linux
+      - name: Package Unix builds
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          mkdir -p dist
+          ARCH=$(uname -m)
+          tar -czf "dist/voxl-${{ matrix.platform }}-${ARCH}.tar.gz" \
+            -C voxl/target/release voxl
+
+      - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: voxl-windows-x64
-          path: voxl/target/release/voxl.exe
+          name: build-${{ matrix.platform }}
+          path: dist/*
           if-no-files-found: error
-          retention-days: 30
+          retention-days: 7
+
+  publish:
+    needs: [check-release, build]
+    if: needs.check-release.outputs.build == 'true'
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Download all builds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: build-*
+          path: dist
+          merge-multiple: true
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.check-release.outputs.tag }}
+        run: |
+          gh release create "voxl-$TAG" dist/* \
+            --repo "$GITHUB_REPOSITORY" \
+            --title "voxl $TAG - Windows, macOS and Linux" \
+            --notes "Community-built binaries for upstream voxl release $TAG.
+
+          Source: https://github.com/tembo/voxl/releases/tag/$TAG"
